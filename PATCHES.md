@@ -222,6 +222,22 @@ payload hex (press an already-paired remote; zero write risk). Version `0.8.0-it
 
 ---
 
+## Transient CONNECT rejection is not an auth failure (`0.8.0-it4wifi.10`)
+
+On 2026-11-25 the IT4WIFI answered `CONNECT` with `<Error><Code>1</Code></Error>` while the
+credentials were fine: the coordinator raised `ConfigEntryAuthFailed`, the entry went to
+`setup_error` and never retried, so the gate stayed `unavailable` for ~28 h until a manual
+reload (which connected at the first try).
+
+- `coordinator._async_update_data`: an auth error now counts as a connection error
+  (`UpdateFailed` → normal polling retry, or `ConfigEntryNotReady` during setup) until it
+  repeats `AUTH_FAILURE_THRESHOLD` (10) times in a row; only then `ConfigEntryAuthFailed`
+  (reauth). The counter is kept in `hass.data` per entry so setup retries add up, and is
+  reset by the first successful poll. ~10 min of rejections before asking for reauth.
+- Commands (`send_action`, …) are unchanged: they already raise `HomeAssistantError`.
+
+---
+
 ## Note on calibration
 
 Position calibration is **not needed** on encoder gates and **fails** on a fast gate

@@ -96,6 +96,14 @@ _LOGGER = logging.getLogger(__name__)
 
 EXTENDED_STATUS_REFRESH_SECONDS = 300.0
 
+# fpizzo20: the IT4WIFI sometimes answers CONNECT with <Error><Code>1</Code> for a while
+# even with good credentials (seen 2026-11-25, recovered by a plain reload). Treat an
+# auth error as transient until it repeats this many times in a row, then ask for reauth.
+# The counter lives in hass.data so it survives setup retries (each one builds a new
+# coordinator).
+AUTH_FAILURE_THRESHOLD = 10
+_AUTH_FAILURES_KEY = "nice_it4wifi_auth_failures"
+
 DEP_MOVEMENT_ACTIONS = {
     DEP_ACTION_PARTIAL_OPEN_1,
     DEP_ACTION_PARTIAL_OPEN_2,
@@ -254,10 +262,25 @@ class NiceBidiDataUpdateCoordinator(
             status = await self.hass.async_add_executor_job(self._read_status_and_maybe_info)
         except NiceBidiAuthError as err:
             self.client.close()
-            self._set_connection_state(CONNECTION_STATE_AUTH_FAILED)
             self.last_error = str(err)
             self._clear_position_simulation()
-            raise ConfigEntryAuthFailed(str(err)) from err
+            failures = self._auth_failures()
+            failures[self.config_entry.entry_id] = (
+                failures.get(self.config_entry.entry_id, 0) + 1
+            )
+            count = failures[self.config_entry.entry_id]
+            if count >= AUTH_FAILURE_THRESHOLD:
+                self._set_connection_state(CONNECTION_STATE_AUTH_FAILED)
+                raise ConfigEntryAuthFailed(str(err)) from err
+            _LOGGER.warning(
+                "Nice authentication rejected (%s/%s), retrying as a connection error: %s",
+                count,
+                AUTH_FAILURE_THRESHOLD,
+                err,
+            )
+            self._set_connection_state(CONNECTION_STATE_FAILED)
+            self.update_interval = ERROR_UPDATE_INTERVAL
+            raise UpdateFailed(f"authentication rejected: {err}") from err
         except (NiceBidiConnectionError, OSError) as err:
             self.client.close()
             self._set_connection_state(CONNECTION_STATE_FAILED)
@@ -266,10 +289,16 @@ class NiceBidiDataUpdateCoordinator(
             self._clear_position_simulation()
             raise UpdateFailed(str(err)) from err
 
+        self._auth_failures().pop(self.config_entry.entry_id, None)
+
         status = self._normalize_status_for_display(self._apply_recent_stop_status_hint(status))
         self._store_successful_status(status)
         self.event_controller.mark_connected()
         return status
+
+    def _auth_failures(self) -> dict[str, int]:
+        """Consecutive auth rejections per entry, kept across setup retries."""
+        return self.hass.data.setdefault(_AUTH_FAILURES_KEY, {})
 
     def _read_status_and_maybe_info(self) -> NiceBidiStatus:
         """Read dynamic status and cache static device info."""
